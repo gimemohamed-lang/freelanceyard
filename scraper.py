@@ -39,6 +39,24 @@ def clean_multiline(text: str) -> str:
     return "\n".join(non_empty)
 
 
+def extract_time_text(container: Any, fallback_text: str = "") -> str:
+    if container is not None:
+        time_el = container.find("time")
+        if time_el:
+            title_attr = clean_spaces(time_el.get("title") or "")
+            if title_attr:
+                return title_attr
+            txt = clean_spaces(time_el.get_text())
+            if txt:
+                return txt
+            dt = clean_spaces(time_el.get("datetime") or "")
+            if dt:
+                return dt[:10]
+    cleaned = clean_spaces(fallback_text)
+    cleaned = re.sub(r"^Posted(\s+at)?\s*:?\s*", "", cleaned, flags=re.IGNORECASE)
+    return cleaned or "غير محدد"
+
+
 def load_seen() -> list[str]:
     if not SEEN_FILE.exists():
         return []
@@ -79,7 +97,14 @@ def fetch_html(session: requests.Session, url: str) -> str | None:
 
 def parse_jobs_list(page_html: str) -> list[dict[str, Any]]:
     soup = BeautifulSoup(page_html, "html.parser")
-    cards = soup.select("div.h-full.p-4.mb-4.bg-white.border.rounded-lg")
+
+    # New semantic layout uses <article> cards; keep legacy selector as fallback
+    cards = soup.select("main article")
+    if not cards:
+        cards = soup.select("article")
+    if not cards:
+        cards = soup.select("div.h-full.p-4.mb-4.bg-white.border.rounded-lg")
+
     jobs: list[dict[str, Any]] = []
 
     for card in cards:
@@ -90,21 +115,37 @@ def parse_jobs_list(page_html: str) -> list[dict[str, Any]]:
         url = title_link["href"].strip()
         title = clean_spaces(title_link.get_text())
 
-        category_el = card.select_one("div.text-stone-500")
-        category = clean_spaces(category_el.get_text()) if category_el else "غير محدد"
-
-        budget_el = card.select_one("span.text-green-700")
-        budget = clean_spaces(budget_el.get_text()) if budget_el else "غير محدد"
-        budget = re.sub(r"^Budget:\s*", "", budget, flags=re.IGNORECASE)
-
+        # Client & Category (new <article> layout puts both <p> tags in the first child <div>)
         client = "غير محدد"
-        user_icon = card.select_one("i.uil-user")
-        if user_icon and user_icon.parent:
-            client = clean_spaces(user_icon.parent.get_text())
+        category = "غير محدد"
 
-        posted_el = card.select_one("div.text-sm.text-gray-400")
-        posted_at = clean_spaces(posted_el.get_text()) if posted_el else "غير محدد"
-        posted_at = re.sub(r"^Posted at:\s*", "", posted_at, flags=re.IGNORECASE)
+        first_div = card.find("div", recursive=False)
+        if first_div:
+            meta_paragraphs = first_div.find_all("p", recursive=False)
+            if len(meta_paragraphs) >= 1:
+                client = clean_spaces(meta_paragraphs[0].get_text()) or "غير محدد"
+            if len(meta_paragraphs) >= 2:
+                category = clean_spaces(meta_paragraphs[1].get_text()) or "غير محدد"
+
+        # Legacy fallbacks if needed
+        if client == "غير محدد":
+            user_icon = card.select_one("i.uil-user")
+            if user_icon and user_icon.parent:
+                client = clean_spaces(user_icon.parent.get_text()) or "غير محدد"
+        if category == "غير محدد":
+            category_el = card.select_one("div.text-stone-500")
+            if category_el:
+                category = clean_spaces(category_el.get_text()) or "غير محدد"
+
+        # Budget (<bdi> in new layout, span.text-green-700 in legacy layout)
+        budget_el = card.select_one("bdi") or card.select_one("span.text-green-700")
+        budget = clean_spaces(budget_el.get_text()) if budget_el else "غير محدد"
+        budget = re.sub(r"^Budget:\s*", "", budget, flags=re.IGNORECASE) or "غير محدد"
+
+        # Posted date (<time title="..."> in new layout, div.text-sm.text-gray-400 in legacy)
+        posted_container = card.select_one("div.mt-auto") or card.select_one("div.text-sm.text-gray-400")
+        posted_fallback = posted_container.get_text() if posted_container else ""
+        posted_at = extract_time_text(posted_container, posted_fallback)
 
         jobs.append(
             {
@@ -130,16 +171,22 @@ def parse_job_details(detail_html: str, base_job: dict[str, Any]) -> dict[str, A
 
     header = soup.select_one("#job-header")
     if header:
-        h3 = header.select_one("h3")
-        if h3:
-            job["title"] = clean_spaces(h3.get_text())
-        h4 = header.select_one("h4")
-        if h4:
-            job["client"] = clean_spaces(h4.get_text())
-        posted_el = header.select_one("div.text-sm.text-gray-400")
-        if posted_el:
-            posted_txt = clean_spaces(posted_el.get_text())
-            job["posted_at"] = re.sub(r"^Posted at:\s*", "", posted_txt, flags=re.IGNORECASE)
+        title_el = header.select_one("h1, h3")
+        if title_el:
+            job["title"] = clean_spaces(title_el.get_text())
+
+        client_el = header.select_one("p, h4")
+        if client_el:
+            job["client"] = clean_spaces(client_el.get_text())
+
+        posted_el = (
+            header.select_one("div.text-sm.text-gray-600")
+            or header.select_one("div.text-sm.text-gray-400")
+            or header
+        )
+        extracted_posted = extract_time_text(posted_el, posted_el.get_text() if posted_el else "")
+        if extracted_posted and extracted_posted != "غير محدد":
+            job["posted_at"] = extracted_posted
 
     details = soup.select_one("#job-details")
     if not details:
@@ -150,7 +197,7 @@ def parse_job_details(detail_html: str, base_job: dict[str, Any]) -> dict[str, A
         job["description"] = clean_multiline(desc_el.get_text())
 
     for section in details.find_all("div", class_="mb-4", recursive=False):
-        heading_el = section.find("h5")
+        heading_el = section.find(["h2", "h5"])
         if not heading_el:
             continue
         heading = clean_spaces(heading_el.get_text()).lower()
@@ -162,7 +209,7 @@ def parse_job_details(detail_html: str, base_job: dict[str, Any]) -> dict[str, A
         if "milestone" in heading:
             milestones = []
             for li in section.select("ul li"):
-                m_title_el = li.find("h5")
+                m_title_el = li.find(["h3", "h5"])
                 m_desc_el = li.select_one("div.break-normal")
                 m_title = clean_spaces(m_title_el.get_text()) if m_title_el else ""
                 m_desc = clean_spaces(m_desc_el.get_text()) if m_desc_el else ""
@@ -179,16 +226,24 @@ def parse_job_details(detail_html: str, base_job: dict[str, Any]) -> dict[str, A
             job["skills"] = skills
 
         elif "deadline" in heading:
-            span = section.find("span")
-            raw = clean_spaces(span.get_text() if span else section.get_text())
-            deadline = re.sub(r"^Deadline\s*:?\s*", "", raw, flags=re.IGNORECASE).strip()
+            time_el = section.find("time")
+            if time_el:
+                deadline = clean_spaces(time_el.get_text()) or clean_spaces(time_el.get("datetime") or "")[:10]
+            else:
+                span = section.find("span")
+                raw = clean_spaces(span.get_text() if span else section.get_text())
+                deadline = re.sub(r"^Deadline\s*:?\s*", "", raw, flags=re.IGNORECASE).strip()
             if deadline:
                 job["deadline"] = deadline
 
         elif "client budget" in heading or "budget" in heading:
-            span = section.find("span")
-            raw = clean_spaces(span.get_text() if span else section.get_text())
-            budget = re.sub(r"^(Client\s+)?Budget\s*:?\s*", "", raw, flags=re.IGNORECASE).strip()
+            bdi_el = section.find("bdi")
+            if bdi_el:
+                budget = clean_spaces(bdi_el.get_text())
+            else:
+                span = section.find("span")
+                raw = clean_spaces(span.get_text() if span else section.get_text())
+                budget = re.sub(r"^(Client\s+)?Budget\s*:?\s*", "", raw, flags=re.IGNORECASE).strip()
             if budget:
                 job["budget"] = budget
 
